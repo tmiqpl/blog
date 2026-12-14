@@ -16,7 +16,7 @@
 package content
 
 import (
-	"bufio"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -42,10 +42,80 @@ var dateLayouts = []string{
 	"2006/01/02",
 }
 
+// 新导出文件的文本字段用 JSON 编码，避免多行摘要、引号和标签分隔符歧义。
+const exportHeader = "---\nblog-format: 1\n"
+
+// Format 保持正文原样，包括首尾空行和换行符。
+func Format(fm FrontMatter, body string) (string, error) {
+	var b strings.Builder
+	b.WriteString(exportHeader)
+	for _, field := range []struct {
+		key   string
+		value any
+	}{
+		{"title", fm.Title}, {"slug", fm.Slug}, {"date", fm.Date}, {"tags", fm.Tags}, {"summary", fm.Summary}, {"draft", fm.Draft},
+	} {
+		raw, err := json.Marshal(field.value)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&b, "%s: %s\n", field.key, raw)
+	}
+	b.WriteString("---\n\n")
+	b.WriteString(body)
+	return b.String(), nil
+}
+
+// parseExport 只解析头部，避免全局替换正文的 CRLF。
+func parseExport(rest string) (FrontMatter, string, error) {
+	var fm FrontMatter
+	fields := map[string]any{"title": &fm.Title, "slug": &fm.Slug, "date": &fm.Date, "tags": &fm.Tags, "summary": &fm.Summary, "draft": &fm.Draft}
+	for {
+		line, next, more := strings.Cut(rest, "\n")
+		if strings.TrimSpace(line) == "---" {
+			body, ok := strings.CutPrefix(next, "\r\n")
+			if !ok {
+				body = strings.TrimPrefix(next, "\n")
+			}
+			return fm, body, nil
+		}
+		if !more {
+			return fm, "", fmt.Errorf("front matter 缺少结束分隔符 ---")
+		}
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			return fm, "", fmt.Errorf("元数据格式错误: %q", line)
+		}
+		if target := fields[key]; target != nil {
+			if err := json.Unmarshal([]byte(value), target); err != nil {
+				return fm, "", fmt.Errorf("解析 %s 失败: %w", key, err)
+			}
+		}
+		rest = next
+	}
+}
+
+var exportHeaderCRLF = strings.ReplaceAll(exportHeader, "\n", "\r\n")
+
+func cutExportHeader(raw string) (string, bool) {
+	if rest, ok := strings.CutPrefix(raw, exportHeader); ok {
+		return rest, true
+	}
+	return strings.CutPrefix(raw, exportHeaderCRLF)
+}
+
+// IsExport 区分本站导出文件与手写 Markdown，恢复时不忽略空正文。
+func IsExport(raw string) bool {
+	_, ok := cutExportHeader(raw)
+	return ok
+}
+
 // Parse 拆分 front matter 与正文。没有 front matter 时返回零值与完整内容。
 func Parse(raw string) (FrontMatter, string, error) {
 	var fm FrontMatter
-
+	if rest, ok := cutExportHeader(raw); ok {
+		return parseExport(rest)
+	}
 	raw = strings.ReplaceAll(raw, "\r\n", "\n")
 	if !strings.HasPrefix(raw, "---\n") {
 		return fm, raw, nil
@@ -69,12 +139,10 @@ func Parse(raw string) (FrontMatter, string, error) {
 }
 
 func parseHeader(header string, fm *FrontMatter) error {
-	sc := bufio.NewScanner(strings.NewReader(header))
 	lineNo := 0
-
-	for sc.Scan() {
+	for rawLine := range strings.SplitSeq(header, "\n") {
 		lineNo++
-		line := strings.TrimSpace(sc.Text())
+		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -118,7 +186,7 @@ func parseHeader(header string, fm *FrontMatter) error {
 			// 未知字段直接忽略，保证向前兼容
 		}
 	}
-	return sc.Err()
+	return nil
 }
 
 // parseList 支持 "a, b, c" 与 "[a, b, c]" 两种写法。

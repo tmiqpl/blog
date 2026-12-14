@@ -167,6 +167,48 @@ func TestIsInitializedWhenOnlySiteInfoExists(t *testing.T) {
 	}
 }
 
+func TestGeneratedSlug(t *testing.T) {
+	for title, want := range map[string]string{"Go 入门": "Go-入门", "SQLite：使用指南": "SQLite-使用指南", "Hello World": "hello-world", "!!!": "", strings.Repeat("中", 121): strings.Repeat("中", 120)} {
+		if got := GenerateSlug(title); got != want {
+			t.Errorf("GenerateSlug(%q)=%q, want %q", title, got, want)
+		}
+	}
+}
+
+func TestConcurrentCreate(t *testing.T) {
+	st := newTestStore(t)
+	type result struct {
+		value string
+		err   error
+	}
+	results := make(chan result, 2)
+	start := make(chan struct{})
+	for _, v := range []string{"first", "second"} {
+		go func() {
+			<-start
+			_, err := st.CreatePost(PostInput{Title: "Go 入门", Content: v, Tags: []string{v}, Published: true})
+			results <- result{v, err}
+		}()
+	}
+	close(start)
+	var winner string
+	for range 2 {
+		r := <-results
+		if r.err == nil {
+			if winner != "" {
+				t.Fatal("两个请求都创建成功")
+			}
+			winner = r.value
+		} else if !strings.Contains(r.err.Error(), "Go-入门") {
+			t.Fatal(r.err)
+		}
+	}
+	p, err := st.GetPostBySlug("Go-入门")
+	if err != nil || winner == "" || p.Content != winner || len(p.Tags) != 1 || p.Tags[0].Name != winner {
+		t.Fatalf("winner=%s post=%+v err=%v", winner, p, err)
+	}
+}
+
 func TestUpsertPostCreateAndUpdate(t *testing.T) {
 	st := newTestStore(t)
 
@@ -838,6 +880,46 @@ func TestValidSlug(t *testing.T) {
 
 	if ValidSlug(strings.Repeat("a", 121)) {
 		t.Error("超过 120 个字符的别名应无效")
+	}
+}
+
+func TestPatchPreservesOmittedFields(t *testing.T) {
+	st := newTestStore(t)
+	id := mustCreate(t, st, PostInput{Title: "Original", Content: "Before", Summary: "Keep", Tags: []string{"keep"}, Published: true})
+	title, body := "New title", "New body"
+	ready := make(chan struct{})
+	results := make(chan error, 2)
+	for _, patch := range []PostPatch{{Title: &title}, {Content: &body}} {
+		go func() { <-ready; _, err := st.PatchPost(id, patch); results <- err }()
+	}
+	close(ready)
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := st.GetPostByID(id)
+	if err != nil || p.Title != title || p.Content != body || p.Slug != "original" || p.Summary != "Keep" || len(p.Tags) != 1 || p.Tags[0].Name != "keep" || !p.Published {
+		t.Fatalf("post=%+v err=%v", p, err)
+	}
+	empty := ""
+	off := false
+	p, err = st.PatchPost(id, PostPatch{Tags: []string{}, Summary: &empty, Published: &off})
+	if err != nil || p.Published || p.Summary != body {
+		t.Fatalf("result=%+v err=%v", p, err)
+	}
+	p, err = st.GetPostByID(id)
+	if err != nil || len(p.Tags) != 0 || p.Published {
+		t.Fatalf("post=%+v err=%v", p, err)
+	}
+	if _, err := st.PatchPost(id, PostPatch{Title: &empty}); err == nil {
+		t.Error("empty title accepted")
+	}
+	if _, err := st.PatchPost(id, PostPatch{Content: &empty}); err == nil {
+		t.Error("empty content accepted")
+	}
+	if _, err := st.PatchPost(id, PostPatch{Slug: &empty}); err == nil {
+		t.Error("empty slug accepted")
 	}
 }
 

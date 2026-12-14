@@ -104,8 +104,8 @@ func usage() {
 
 说明:
   serve   启动 HTTP 服务（默认命令），前台在 /，管理后台在 /admin
-  import  从目录中的 Markdown 文件批量导入文章，默认目录 posts
-  export  把数据库中的文章导出为 Markdown 文件，默认目录 posts-export
+  import  从 Markdown 批量导入（默认 posts）；显式 slug 可更新，自动别名冲突整批取消
+  export  导出到新目录或空目录（默认 posts-export），文件名为 post-<ID>.md
   version 打印版本与构建目标平台
   help    查看本帮助（-h / --help 等效，各子命令也支持 -h）
 
@@ -336,18 +336,20 @@ func cmdImport(args []string) error {
 	}
 	defer db.Close()
 
-	var created, updated int
+	var inputs []store.PostInput
+	var paths []string
 	for _, path := range files {
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			return fmt.Errorf("读取 %s 失败: %w", path, err)
 		}
 
-		fm, body, err := content.Parse(string(raw))
+		source := string(raw)
+		fm, body, err := content.Parse(source)
 		if err != nil {
 			return fmt.Errorf("解析 %s 失败: %w", path, err)
 		}
-		if strings.TrimSpace(body) == "" {
+		if strings.TrimSpace(body) == "" && !content.IsExport(source) {
 			fmt.Printf("  跳过 %s：正文为空\n", filepath.Base(path))
 			continue
 		}
@@ -357,11 +359,9 @@ func cmdImport(args []string) error {
 			title = fallbackTitle(body, path)
 		}
 		slug := fm.Slug
-		if slug == "" {
-			slug = store.Slugify(title)
-		}
 
-		_, isNew, err := db.UpsertPost(store.PostInput{
+		paths = append(paths, path)
+		inputs = append(inputs, store.PostInput{
 			Title:     title,
 			Slug:      slug,
 			Summary:   fm.Summary,
@@ -370,10 +370,25 @@ func cmdImport(args []string) error {
 			CreatedAt: fm.Date,
 			Tags:      fm.Tags,
 		})
-		if err != nil {
+	}
+	results, err := db.ImportPosts(inputs)
+	if err != nil {
+		var failed *store.ImportError
+		if errors.As(err, &failed) {
+			path := paths[failed.Index]
+			if failed.Previous >= 0 {
+				path += " 与 " + paths[failed.Previous]
+			}
 			return fmt.Errorf("导入 %s 失败: %w", path, err)
 		}
-
+		return fmt.Errorf("导入失败: %w", err)
+	}
+	var created, updated int
+	for i, isNew := range results {
+		title, slug := inputs[i].Title, inputs[i].Slug
+		if slug == "" {
+			slug = store.GenerateSlug(title)
+		}
 		action := "更新"
 		if isNew {
 			action = "新增"
@@ -397,7 +412,7 @@ func markdownFiles(dir string) ([]string, error) {
 			return err
 		}
 		if d.IsDir() {
-			if name := d.Name(); name != "." && strings.HasPrefix(name, ".") {
+			if path != dir && strings.HasPrefix(d.Name(), ".") {
 				return filepath.SkipDir
 			}
 			return nil
@@ -458,40 +473,55 @@ func cmdExport(args []string) error {
 		fmt.Println("数据库中没有文章可导出。")
 		return nil
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	if len(entries) > 0 {
+		return fmt.Errorf("导出目录 %s 非空，请指定空目录以免混入或覆盖旧备份", dir)
+	}
+	// 先检查所有历史别名映射，避免导出相互覆盖的文章。
+	seen := make(map[string]int64, len(posts))
+	for _, p := range posts {
+		if !store.ValidSlug(p.Slug) {
+			slug := store.SanitizeSlug(p.Slug)
+			if slug == "" {
+				slug = store.GenerateSlug(p.Title)
+			}
+			if slug == "" {
+				return fmt.Errorf("文章 %d 无法生成合法别名，请先手动指定 slug", p.ID)
+			}
+			fmt.Printf("  文章 %d 的历史别名仅在导出副本中调整：%q → %q\n", p.ID, p.Slug, slug)
+			p.Slug = slug
+		}
+		if other, ok := seen[p.Slug]; ok {
+			return fmt.Errorf("文章 %d 与 %d 的导出别名 %q 冲突，请手动指定不同的 slug", other, p.ID, p.Slug)
+		}
+		seen[p.Slug] = p.ID
+	}
 	for _, p := range posts {
 		names := make([]string, 0, len(p.Tags))
 		for _, t := range p.Tags {
 			names = append(names, t.Name)
 		}
 
-		var b strings.Builder
-		b.WriteString("---\n")
-		fmt.Fprintf(&b, "title: %s\n", p.Title)
-		fmt.Fprintf(&b, "slug: %s\n", p.Slug)
-		fmt.Fprintf(&b, "date: %s\n", p.CreatedAt.Format("2006-01-02 15:04:05"))
-		if len(names) > 0 {
-			fmt.Fprintf(&b, "tags: %s\n", strings.Join(names, ", "))
+		raw, err := content.Format(content.FrontMatter{
+			Title: p.Title, Slug: p.Slug, Date: p.CreatedAt,
+			Tags: names, Summary: p.Summary, Draft: !p.Published,
+		}, p.Content)
+		if err != nil {
+			return fmt.Errorf("导出文章 %d: %w", p.ID, err)
 		}
-		if p.Summary != "" {
-			fmt.Fprintf(&b, "summary: %s\n", p.Summary)
+		path := filepath.Join(dir, exportFileName(p.ID))
+		file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return err
 		}
-		fmt.Fprintf(&b, "draft: %t\n", !p.Published)
-		b.WriteString("---\n\n")
-		b.WriteString(p.Content)
-		if !strings.HasSuffix(p.Content, "\n") {
-			b.WriteString("\n")
-		}
-
-		name := p.Slug
-		if name == "" {
-			name = fmt.Sprintf("post-%d", p.ID)
-		}
-		path := filepath.Join(dir, name+".md")
-		if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		_, writeErr := file.WriteString(raw)
+		if err := errors.Join(writeErr, file.Close()); err != nil {
 			return fmt.Errorf("写入 %s 失败: %w", path, err)
 		}
 		fmt.Printf("  导出 %s\n", path)
@@ -563,6 +593,9 @@ func (r *statusRecorder) Flush() {
 		f.Flush()
 	}
 }
+
+// 文件名仅依赖数据库 ID，不受别名大小写、长度及文件系统限制影响。
+func exportFileName(id int64) string { return fmt.Sprintf("post-%d.md", id) }
 
 func env(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {

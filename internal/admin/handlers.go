@@ -495,14 +495,10 @@ func (s *Server) savePost(w http.ResponseWriter, r *http.Request, sess *auth.Ses
 
 	slug := form.Slug
 	if slug == "" {
-		slug = store.Slugify(form.Title)
+		slug = store.GenerateSlug(form.Title)
 	}
 	if !store.ValidSlug(slug) {
 		errs = append(errs, "别名只能包含中文、字母、数字、连字符和下划线")
-	} else if taken, err := s.store.SlugTaken(slug, id); err != nil {
-		errs = append(errs, "校验别名失败，请重试")
-	} else if taken {
-		errs = append(errs, "别名「"+slug+"」已被其他文章占用")
 	}
 
 	createdAt, err := parseFormDate(form.CreatedAt)
@@ -526,13 +522,11 @@ func (s *Server) savePost(w http.ResponseWriter, r *http.Request, sess *auth.Ses
 		Tags:      tags,
 	}
 
-	// 编辑走按 ID 更新：UpsertPost 按 slug 定位，改别名会查不到原记录而新增一篇
-	// （见 issue #3）；新建（id == 0）仍走 UpsertPost。
-	var isNew bool
+	// 按 ID 编辑；新建遇到同名文章不能覆盖。
 	if id != 0 {
 		err = s.store.UpdatePostByID(id, input)
 	} else {
-		_, isNew, err = s.store.UpsertPost(input)
+		_, err = s.store.CreatePost(input)
 	}
 	if err != nil {
 		s.renderEditorWithErrors(w, r, sess, id, form, []string{"保存失败：" + err.Error()}, title)
@@ -540,7 +534,7 @@ func (s *Server) savePost(w http.ResponseWriter, r *http.Request, sess *auth.Ses
 	}
 
 	action := "已更新"
-	if isNew {
+	if id == 0 {
 		action = "已发布"
 		if !form.Published {
 			action = "已保存为草稿"

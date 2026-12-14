@@ -84,7 +84,7 @@ func (s *Store) SearchPosts(keyword string, limit, offset int) ([]*models.Post, 
 	where, args := searchWhere(keyword)
 	rows, err := s.db.Query(
 		`SELECT `+postColumns+` FROM posts p`+where+
-		` ORDER BY p.created_at DESC, p.id DESC
+			` ORDER BY p.created_at DESC, p.id DESC
 		 LIMIT ? OFFSET ?`, append(args, limit, offset)...)
 	if err != nil {
 		return nil, fmt.Errorf("搜索文章失败: %w", err)
@@ -199,6 +199,12 @@ func collectPosts(rows *sql.Rows) ([]*models.Post, error) {
 
 // attachTags 一次性为一批文章填充标签，避免 N+1 查询。
 func (s *Store) attachTags(posts []*models.Post) error {
+	return attachTags(s.db, posts)
+}
+
+func attachTags(db interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, posts []*models.Post) error {
 	if len(posts) == 0 {
 		return nil
 	}
@@ -217,7 +223,7 @@ func (s *Store) attachTags(posts []*models.Post) error {
 	          JOIN tags t ON t.id = pt.tag_id
 	          WHERE pt.post_id IN (` + strings.Join(placeholders, ",") + `)
 	          ORDER BY t.name`
-	rows, err := s.db.Query(query, args...)
+	rows, err := db.Query(query, args...)
 	if err != nil {
 		return fmt.Errorf("查询文章标签失败: %w", err)
 	}

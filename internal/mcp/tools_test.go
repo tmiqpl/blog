@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -143,6 +144,21 @@ func TestCreatePost(t *testing.T) {
 	}
 }
 
+func TestCreateMixedTitle(t *testing.T) {
+	st := newTestStore(t)
+	session := connect(t, st)
+	for i, body := range []string{"first", "second"} {
+		text, failed := callTool(t, session, "create_post", map[string]any{"title": "Go 入门", "content": body})
+		if failed != (i == 1) {
+			t.Fatalf("create %d: %s", i, text)
+		}
+	}
+	post, err := st.GetPostBySlug("Go-入门")
+	if err != nil || post.Content != "first" {
+		t.Fatalf("post=%v err=%v", post, err)
+	}
+}
+
 func TestCreatePostAsDraft(t *testing.T) {
 	st := newTestStore(t)
 	session := connect(t, st)
@@ -277,6 +293,42 @@ func TestUpdatePostErrors(t *testing.T) {
 	_ = json.Unmarshal([]byte(text), &created)
 	if _, isErr := callTool(t, session, "update_post", map[string]any{"id": created.ID, "title": "  "}); !isErr {
 		t.Error("空标题应返回错误")
+	}
+}
+
+func TestListOffset(t *testing.T) {
+	st := newTestStore(t)
+	session := connect(t, st)
+	inputs := make([]store.PostInput, 101)
+	for i := range inputs {
+		inputs[i] = store.PostInput{Title: fmt.Sprintf("post-%d", i), Content: "x"}
+	}
+	if _, err := st.ImportPosts(inputs); err != nil {
+		t.Fatal(err)
+	}
+	text, failed := callTool(t, session, "list_posts", map[string]any{"offset": 100, "limit": 100})
+	var out listPostsOutput
+	if failed || json.Unmarshal([]byte(text), &out) != nil || out.Total != 101 || out.Count != 1 || len(out.Posts) != 1 || out.Posts[0].Slug != "post-0" {
+		t.Fatalf("offset=100: failed=%v total=%d count=%d", failed, out.Total, out.Count)
+	}
+	if _, failed := callTool(t, session, "list_posts", map[string]any{"offset": -1}); !failed {
+		t.Error("negative offset accepted")
+	}
+}
+
+func TestPatchEmptyTags(t *testing.T) {
+	st := newTestStore(t)
+	session := connect(t, st)
+	id, err := st.CreatePost(store.PostInput{Title: "Post", Content: "Keep", Tags: []string{"go"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text, failed := callTool(t, session, "update_post", map[string]any{"id": id, "tags": []string{}}); failed {
+		t.Fatal(text)
+	}
+	p, err := st.GetPostByID(id)
+	if err != nil || p.Content != "Keep" || len(p.Tags) != 0 {
+		t.Fatalf("post=%+v err=%v", p, err)
 	}
 }
 

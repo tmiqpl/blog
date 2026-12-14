@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 
@@ -81,17 +80,10 @@ func (s *Server) handleCreatePost(_ context.Context, _ *sdk.CallToolRequest, in 
 
 	slug := strings.TrimSpace(in.Slug)
 	if slug == "" {
-		// 自动生成：Slugify 对中英混排会原样返回标题，可能含空格等非法字符，
-		// 故再用 sanitizeSlug 清洗一次，保证 AI 传入常见中文标题时不会卡住。
-		slug = sanitizeSlug(store.Slugify(in.Title))
+		slug = store.GenerateSlug(in.Title)
 	}
 	if !store.ValidSlug(slug) {
 		return errResult("别名 %q 不合法：只能包含中文、字母、数字、连字符和下划线", slug)
-	}
-	if taken, err := s.store.SlugTaken(slug, 0); err != nil {
-		return errResult("校验别名失败：%v", err)
-	} else if taken {
-		return errResult("别名 %q 已被其他文章占用，请换一个或改用 update_post", slug)
 	}
 
 	createdAt, err := parseTimeArg(in.CreatedAt)
@@ -104,7 +96,7 @@ func (s *Server) handleCreatePost(_ context.Context, _ *sdk.CallToolRequest, in 
 		published = *in.Published
 	}
 
-	id, isNew, err := s.store.UpsertPost(store.PostInput{
+	id, err := s.store.CreatePost(store.PostInput{
 		Title:     in.Title,
 		Slug:      slug,
 		Summary:   in.Summary,
@@ -118,7 +110,7 @@ func (s *Server) handleCreatePost(_ context.Context, _ *sdk.CallToolRequest, in 
 	}
 
 	return jsonResult(createPostOutput{
-		ID: id, Slug: slug, URL: postURL(slug), Published: published, Created: isNew,
+		ID: id, Slug: slug, URL: postURL(slug), Published: published, Created: true,
 	})
 }
 
@@ -147,70 +139,18 @@ func (s *Server) handleUpdatePost(_ context.Context, _ *sdk.CallToolRequest, in 
 		return errResult("id 必须为正整数")
 	}
 
-	post, err := s.store.GetPostByID(in.ID)
+	post, err := s.store.PatchPost(in.ID, store.PostPatch{
+		Title: in.Title, Slug: in.Slug, Content: in.Content, Summary: in.Summary, Published: in.Published, Tags: in.Tags,
+	})
 	if errors.Is(err, store.ErrNotFound) {
 		return errResult("文章 %d 不存在，可用 list_posts 查看现有文章", in.ID)
 	}
 	if err != nil {
-		return errResult("读取文章失败：%v", err)
-	}
-
-	// 未传入的字段保留原值
-	title := post.Title
-	content := post.Content
-	slug := post.Slug
-	summary := post.Summary
-	published := post.Published
-
-	if in.Title != nil {
-		title = strings.TrimSpace(*in.Title)
-		if title == "" {
-			return errResult("标题不能为空")
-		}
-	}
-	if in.Content != nil {
-		content = *in.Content
-		if strings.TrimSpace(content) == "" {
-			return errResult("正文不能为空")
-		}
-	}
-	if in.Slug != nil {
-		slug = strings.TrimSpace(*in.Slug)
-		if !store.ValidSlug(slug) {
-			return errResult("别名 %q 不合法：只能包含中文、字母、数字、连字符和下划线", slug)
-		}
-		if taken, err := s.store.SlugTaken(slug, post.ID); err != nil {
-			return errResult("校验别名失败：%v", err)
-		} else if taken {
-			return errResult("别名 %q 已被其他文章占用", slug)
-		}
-	}
-	if in.Summary != nil {
-		summary = strings.TrimSpace(*in.Summary)
-	}
-	if in.Published != nil {
-		published = *in.Published
-	}
-
-	tags := postTagNames(post)
-	if in.Tags != nil {
-		tags = in.Tags
-	}
-
-	// 按 ID 更新，允许同时修改 slug（UpsertPost 按 slug 定位，改 slug 会变成新增）
-	if err := s.store.UpdatePostByID(in.ID, store.PostInput{
-		Title:     title,
-		Slug:      slug,
-		Summary:   summary,
-		Content:   content,
-		Published: published,
-		Tags:      tags,
-	}); err != nil {
 		return errResult("更新文章失败：%v", err)
 	}
 
 	return jsonResult(updatePostOutput{
-		ID: in.ID, Slug: slug, URL: postURL(slug), Published: published, Updated: true,
+		ID: post.ID, Slug: post.Slug, URL: postURL(post.Slug), Published: post.Published, Updated: true,
 	})
 }
 
@@ -220,6 +160,7 @@ type listPostsInput struct {
 	Status  string `json:"status,omitempty" jsonschema:"按状态筛选：all（全部，默认）| published（仅已发布）| draft（仅草稿）"`
 	Keyword string `json:"keyword,omitempty" jsonschema:"按标题或正文关键词过滤"`
 	Limit   int    `json:"limit,omitempty" jsonschema:"最多返回多少条，默认 20，上限 100"`
+	Offset  int    `json:"offset,omitempty" jsonschema:"跳过的记录数，默认 0，不能为负数"`
 }
 
 type postSummary struct {
@@ -250,6 +191,9 @@ func (s *Server) handleListPosts(_ context.Context, _ *sdk.CallToolRequest, in l
 		return errResult("status 只能是 all、published 或 draft")
 	}
 
+	if in.Offset < 0 {
+		return errResult("offset 不能为负数")
+	}
 	limit := in.Limit
 	if limit <= 0 {
 		limit = 20
@@ -261,7 +205,7 @@ func (s *Server) handleListPosts(_ context.Context, _ *sdk.CallToolRequest, in l
 	posts, total, err := s.store.ListPostsAdmin(store.PostFilter{
 		Status:  status,
 		Keyword: in.Keyword,
-	}, limit, 0)
+	}, limit, in.Offset)
 	if err != nil {
 		return errResult("读取文章列表失败：%v", err)
 	}
@@ -335,19 +279,6 @@ func postTagNames(p *models.Post) []string {
 		names = append(names, t.Name)
 	}
 	return names
-}
-
-// disallowedSlugRune 匹配 slug 中不允许的字符，与 store.ValidSlug 允许的字符集互补。
-var disallowedSlugRune = regexp.MustCompile(`[^\p{Han}\p{Latin}\p{N}_-]+`)
-
-// sanitizeSlug 把 slug 清洗为 store.ValidSlug 能接受的字符集：
-// 非法字符（空格、标点、斜杠等）替换为连字符，并去掉首尾分隔符。
-func sanitizeSlug(slug string) string {
-	out := disallowedSlugRune.ReplaceAllString(strings.TrimSpace(slug), "-")
-	for strings.Contains(out, "--") {
-		out = strings.ReplaceAll(out, "--", "-")
-	}
-	return strings.Trim(out, "-")
 }
 
 // parseTimeArg 解析可选的 RFC3339 时间参数，空字符串返回零值。

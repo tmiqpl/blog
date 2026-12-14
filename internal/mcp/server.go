@@ -102,7 +102,7 @@ func (s *Server) registerTools() {
 	sdk.AddTool(s.server, &sdk.Tool{
 		Name:        "list_posts",
 		Title:       "列出文章",
-		Description: "列出文章（含草稿），返回 ID、标题、别名、摘要、标签、状态与时间。不含正文，可用 get_post 读取全文。",
+		Description: "列出文章（含草稿），可用 limit 和 offset 分页。返回 ID、标题、别名、摘要、标签、状态与时间。不含正文，可用 get_post 读取全文。",
 		Annotations: &sdk.ToolAnnotations{
 			Title:           "列出文章",
 			ReadOnlyHint:    true,

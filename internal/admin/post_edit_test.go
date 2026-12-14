@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/tmiqpl/blog/internal/auth"
@@ -128,6 +129,53 @@ func TestEditPostSlugConflictRejected(t *testing.T) {
 	}
 	if got := countAll(t, st); got != 2 {
 		t.Errorf("冲突时不应新增记录，总数 = %d，期望 2", got)
+	}
+}
+
+func TestDraftPreview(t *testing.T) {
+	env := newTestServer(t, CaptchaModeOff)
+	id, err := env.store.CreatePost(store.PostInput{Title: "Draft", Content: "private"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookies := map[string]string{auth.SessionCookieName: loginSession(t, env.server)}
+	page := func() string {
+		rec := doRequest(env.server, http.MethodGet, "/admin/posts/"+strconv.FormatInt(id, 10)+"/edit", nil, cookies)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("edit: %d", rec.Code)
+		}
+		return rec.Body.String()
+	}
+	html := page()
+	if strings.Contains(html, `href="/post/draft"`) || !strings.Contains(html, `href="#editor-preview"`) || !strings.Contains(html, `id="editor-preview"`) {
+		t.Error("草稿应链接到后台预览")
+	}
+	if _, err := env.store.GetPostBySlug("draft"); err != store.ErrNotFound {
+		t.Fatalf("draft visibility: %v", err)
+	}
+	if err := env.store.SetPublished(id, true); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(page(), `href="/post/draft"`) {
+		t.Error("已发布文章应有公开链接")
+	}
+}
+
+func TestCreateMixedTitle(t *testing.T) {
+	env := newTestServer(t, CaptchaModeOff)
+	srv := env.server
+	session := loginSession(t, srv)
+	form := url.Values{auth.CSRFFormField: {sessionCSRF(t, srv, session)}, "title": {"Go 入门"}, "published": {"on"}}
+	for i, status := range []int{http.StatusSeeOther, http.StatusUnprocessableEntity} {
+		form.Set("content", strconv.Itoa(i))
+		rec := doRequest(srv, http.MethodPost, "/admin/posts", form, map[string]string{auth.SessionCookieName: session})
+		if rec.Code != status {
+			t.Fatalf("create %d: status %d, want %d", i, rec.Code, status)
+		}
+	}
+	post, err := env.store.GetPostBySlug("Go-入门")
+	if err != nil || post.Content != "0" {
+		t.Fatalf("post=%v err=%v", post, err)
 	}
 }
 

@@ -49,6 +49,22 @@ draft: true
 	}
 }
 
+func TestFormatParse(t *testing.T) {
+	fm := FrontMatter{Title: `"Go: 入门"`, Slug: "Go-入门", Tags: []string{"a,b", "C++"}, Date: time.Date(2021, 2, 3, 4, 5, 6, 0, time.UTC), Draft: true, Summary: "first\r\n---\ndraft: false\n" + strings.Repeat("字", 30000)}
+	body := "\n# 原文\r\n---\n末尾没有换行"
+	raw, err := Format(fm, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, text, err := Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, fm) || text != body {
+		t.Fatalf("round trip failed: summary bytes=%d, body=%q", len(got.Summary), text)
+	}
+}
+
 func TestParseWithoutFrontMatter(t *testing.T) {
 	raw := "# 只有正文\n\n内容"
 

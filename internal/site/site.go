@@ -25,7 +25,8 @@ func Load(st *store.Store, defaults Info) Info {
 
 	out := defaults
 	pick := func(key, current string) string {
-		if v, ok := values[key]; ok && v != "" {
+		// 空字符串表示站主主动清空，只有缺少配置时才使用默认值。
+		if v, ok := values[key]; ok {
 			return v
 		}
 		return current

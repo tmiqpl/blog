@@ -11,7 +11,11 @@
            placeholder="文章标题…" required autofocus autocomplete="off">
     <div class="editor-head-actions">
       {{if not .IsNew}}
-        <a class="btn btn-sm" href="/post/{{.Form.Slug}}" target="_blank" rel="noopener noreferrer">预览 ↗</a>
+        {{if and .Form.Published (not .Errors)}}
+          <a class="btn btn-sm" href="/post/{{.Form.Slug}}" target="_blank" rel="noopener noreferrer">预览 ↗</a>
+        {{else}}
+          <a class="btn btn-sm" href="#editor-preview">预览</a>
+        {{end}}
       {{end}}
       <a class="btn" href="/admin/posts">取消</a>
       <button class="btn btn-primary" type="submit" id="editor-submit">保存</button>
@@ -94,7 +98,7 @@
         <span class="spacer"></span>
         <span class="editor-stats" id="editor-stats"></span>
       </div>
-      <div class="prose editor-preview" id="editor-preview"></div>
+      <div class="prose editor-preview" id="editor-preview" tabindex="-1"></div>
     </div>
   </div>
 </form>

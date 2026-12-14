@@ -5,8 +5,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/tmiqpl/blog/internal/store"
 )
 
 // flushableRecorder 在 httptest.ResponseRecorder 基础上补一个 Flush，
@@ -58,5 +62,23 @@ func TestLogRequestsForwardsFlush(t *testing.T) {
 	}
 	if rec.Code != http.StatusOK {
 		t.Errorf("状态码应为 200，实际 %d", rec.Code)
+	}
+}
+
+func TestExportNameRejectsPathTraversal(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(t.TempDir(), "db")
+	st := transferDB(t, path)
+	id, err := st.CreatePost(store.PostInput{Title: "旧文", Content: "正文"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacySlug(t, path, id, "../old")
+	if err := cmdExport([]string{"-db", path, dir}); err != nil {
+		t.Fatal(err)
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 1 || files[0].Name() != "post-1.md" {
+		t.Fatalf("files=%v err=%v", files, err)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/andybalholm/brotli"
 )
@@ -555,5 +556,38 @@ func TestCustomThreshold(t *testing.T) {
 	}
 	if high.Body.String() != body {
 		t.Fatalf("响应体 = %q，期望原样透传", high.Body.String())
+	}
+}
+
+// deadlineWriter 记录 SetWriteDeadline 是否穿透压缩中间件到达底层。
+type deadlineWriter struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+	called   bool
+}
+
+func (d *deadlineWriter) SetWriteDeadline(t time.Time) error {
+	d.deadline = t
+	d.called = true
+	return nil
+}
+
+// TestResponseWriterForwardsWriteDeadline 验证压缩中间件不阻断
+// http.ResponseController 的 SetWriteDeadline：MCP 的 SSE 流依赖它放宽写超时。
+func TestResponseWriterForwardsWriteDeadline(t *testing.T) {
+	rec := &deadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+
+	handler := DefaultSpec().Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := http.NewResponseController(w).SetWriteDeadline(time.Time{}); err != nil {
+			t.Errorf("SetWriteDeadline 不应返回错误: %v", err)
+		}
+	}))
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/mcp", nil))
+
+	if !rec.called {
+		t.Fatal("SetWriteDeadline 应穿透压缩中间件")
+	}
+	if !rec.deadline.IsZero() {
+		t.Errorf("应清除写超时（零值），实际 %v", rec.deadline)
 	}
 }

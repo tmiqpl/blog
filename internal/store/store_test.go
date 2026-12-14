@@ -3,7 +3,9 @@ package store
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1008,5 +1010,122 @@ func TestUpdatePostByIDValidation(t *testing.T) {
 
 	if err := st.UpdatePostByID(id, PostInput{Title: "   ", Content: "a"}); err == nil {
 		t.Error("空标题应返回错误")
+	}
+}
+
+func TestUpsertPostRejectsInvalidSlug(t *testing.T) {
+	st := newTestStore(t)
+
+	for _, slug := range []string{"../escape", "a/b", "with space", "a.b"} {
+		if _, _, err := st.UpsertPost(PostInput{
+			Title: "标题", Slug: slug, Content: "正文", Published: true,
+		}); err == nil {
+			t.Errorf("slug %q 应被拒绝", slug)
+		}
+	}
+}
+
+func TestUpsertPostSanitizesGeneratedSlug(t *testing.T) {
+	st := newTestStore(t)
+
+	id := mustCreate(t, st, PostInput{
+		Title: "Hello, World! 你好。", Content: "正文", Published: true,
+	})
+
+	post, err := st.GetPostByID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ValidSlug(post.Slug) {
+		t.Errorf("自动生成的 slug %q 应满足 ValidSlug", post.Slug)
+	}
+}
+
+func TestUpdatePostByIDRejectsInvalidSlug(t *testing.T) {
+	st := newTestStore(t)
+	id := mustCreate(t, st, PostInput{Title: "A", Slug: "a", Content: "x", Published: true})
+
+	if err := st.UpdatePostByID(id, PostInput{
+		Title: "A", Slug: "../../etc/passwd", Content: "x", Published: true,
+	}); err == nil {
+		t.Error("更新为非法 slug 应报错")
+	}
+}
+
+func TestRenameTagRejectsInvalidSlug(t *testing.T) {
+	st := newTestStore(t)
+	mustCreate(t, st, PostInput{Title: "A", Slug: "a", Content: "x", Published: true, Tags: []string{"标签"}})
+
+	tags, err := st.ListTagsAdmin()
+	if err != nil || len(tags) != 1 {
+		t.Fatalf("读取标签失败: %v, %d", err, len(tags))
+	}
+
+	if err := st.RenameTag(tags[0].ID, "标签", "../evil"); err == nil {
+		t.Error("非法 slug 应被拒绝")
+	}
+}
+
+func TestSearchEscapesLikeWildcards(t *testing.T) {
+	st := newTestStore(t)
+	mustCreate(t, st, PostInput{Title: "1000 users", Slug: "a", Content: "x", Published: true})
+	mustCreate(t, st, PostInput{Title: "100% done", Slug: "b", Content: "x", Published: true})
+
+	posts, err := st.SearchPosts("100%", 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(posts) != 1 || posts[0].Title != "100% done" {
+		t.Errorf("百分号应按字面匹配，实际命中 %d 篇", len(posts))
+	}
+
+	all, err := st.SearchPosts("%", 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 1 {
+		t.Errorf("单独搜索 %% 只应命中包含 %% 的文章，实际命中 %d 篇", len(all))
+	}
+}
+
+func TestOpenRejectsAmbiguousPath(t *testing.T) {
+	if _, err := Open(filepath.Join(t.TempDir(), "a?b.db")); err == nil {
+		t.Error("路径中含 ? 会让 DSN 解析歧义，应直接报错")
+	}
+}
+
+func TestOpenRestrictsDatabasePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 不支持 POSIX 文件权限")
+	}
+
+	path := filepath.Join(t.TempDir(), "perm.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("数据库权限 = %o，期望 600", perm)
+	}
+}
+
+func TestOpenInMemoryDatabase(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("内存库应可打开: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	if err := st.SetSetting(SettingSiteTitle, "标题"); err != nil {
+		t.Fatalf("写入设置失败: %v", err)
+	}
+	if v, _ := st.GetSetting(SettingSiteTitle); v != "标题" {
+		t.Errorf("设置读取 = %q", v)
 	}
 }

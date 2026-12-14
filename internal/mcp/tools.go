@@ -80,7 +80,12 @@ func (s *Server) handleCreatePost(_ context.Context, _ *sdk.CallToolRequest, in 
 
 	slug := strings.TrimSpace(in.Slug)
 	if slug == "" {
+		// 自动生成：Slugify 对中英混排会原样返回标题，可能含空格等非法字符，
+		// 故再用 SanitizeSlug 清洗一次，保证 AI 传入常见中文标题时不会卡住。
 		slug = store.GenerateSlug(in.Title)
+		if slug == "" {
+			return errResult("无法从标题生成合法别名，请显式提供 slug")
+		}
 	}
 	if !store.ValidSlug(slug) {
 		return errResult("别名 %q 不合法：只能包含中文、字母、数字、连字符和下划线", slug)

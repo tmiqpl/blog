@@ -72,11 +72,24 @@ func (s *Store) ListPostsByTag(tagSlug string, limit, offset int) ([]*models.Pos
 	return posts, s.attachTags(posts)
 }
 
+// likeEscaper 把 LIKE 的通配符转义成字面量，避免用户输入的 % 与 _ 被当成通配符
+// （搜「%」命中全站、搜「a_b」误中「axb」）。配合 SQL 里的 ESCAPE '\' 使用。
+var likeEscaper = strings.NewReplacer(
+	`\`, `\\`,
+	`%`, `\%`,
+	`_`, `\_`,
+)
+
+// likePattern 把关键词包装成「包含」模式，并转义其中的通配符。
+func likePattern(keyword string) string {
+	return "%" + likeEscaper.Replace(keyword) + "%"
+}
+
 // searchWhere 返回搜索的公共 WHERE 子句与参数，
 // 供 SearchPosts 与 CountSearchPosts 共享，避免两处条件漂移。
 func searchWhere(keyword string) (string, []any) {
-	like := "%" + keyword + "%"
-	return ` WHERE p.published = 1 AND (p.title LIKE ? OR p.content LIKE ? OR p.summary LIKE ?)`, []any{like, like, like}
+	like := likePattern(keyword)
+	return ` WHERE p.published = 1 AND (p.title LIKE ? ESCAPE '\' OR p.content LIKE ? ESCAPE '\' OR p.summary LIKE ? ESCAPE '\')`, []any{like, like, like}
 }
 
 // SearchPosts 在标题、正文与摘要中做模糊匹配，按创建时间倒序分页。

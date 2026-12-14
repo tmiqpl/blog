@@ -18,6 +18,7 @@ import (
 	"compress/zlib"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"strconv"
@@ -106,7 +107,12 @@ func (s Spec) Middleware(next http.Handler) http.Handler {
 		cw := &responseWriter{ResponseWriter: w, req: r, minSize: minSize}
 		// 处理器返回后收尾：把没超过阈值的内容原样写出，
 		// 并关闭压缩器写入收尾字节（如 gzip 的 CRC 与长度）。
-		defer func() { _ = cw.Close() }()
+		// 收尾失败时客户端会收到截断的响应，至少要在日志里留一条线索。
+		defer func() {
+			if err := cw.Close(); err != nil {
+				slog.Warn("压缩响应收尾失败", "path", r.URL.Path, "error", err)
+			}
+		}()
 
 		next.ServeHTTP(cw, r)
 	})
@@ -348,6 +354,10 @@ func (w *responseWriter) Close() error {
 	}
 	return nil
 }
+
+// Unwrap 让 http.ResponseController 能穿过这层包装，
+// 从而使用 SetWriteDeadline 等底层能力（MCP 的 SSE 流需要）。
+func (w *responseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // Flush 立刻把已有内容发出去。处理器主动 Flush 意味着它在做流式输出，
 // 此时不该继续缓冲等待阈值，直接按原样透传。

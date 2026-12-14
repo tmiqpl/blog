@@ -24,6 +24,9 @@ TimeoutStopSec=15
 Restart=on-failure
 RestartSec=3
 
+# 新建文件默认只有属主可读写（数据库里有密码哈希与 MCP 令牌）
+UMask=0077
+
 # 加固：只允许写自己的数据目录
 NoNewPrivileges=true
 PrivateTmp=true

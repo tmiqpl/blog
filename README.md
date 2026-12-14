@@ -222,7 +222,18 @@ go build -trimpath -ldflags "-s -w -X main.version=$ver -X main.buildDate=$stamp
 > 阈值调大意味着压缩得更少；调得过小反而会让响应变大、更费 CPU。
 > 上限是 1GB，再大就等于不压，请直接用 `off`。
 
-也支持环境变量：`BLOG_ADDR`、`BLOG_DB`、`BLOG_ABOUT`、`BLOG_ADMIN_USER`、`BLOG_CAPTCHA`、`BLOG_COMPRESS`、`BLOG_TITLE`、`BLOG_AUTHOR`、`BLOG_DESCRIPTION`、`BLOG_BIO`、`BLOG_GITHUB`、`BLOG_EMAIL`、`BLOG_ICP`。
+`-trusted-proxies` 指定受信反向代理（IP 或 CIDR，逗号分隔），默认留空表示不信任任何代理：
+
+| 取值 | 说明 |
+| --- | --- |
+| 留空 | 只认 TCP 层的 `RemoteAddr`，忽略 `X-Forwarded-For` / `X-Forwarded-Proto` |
+| `127.0.0.1` | 放在本机 Nginx 后面时使用，按真实客户端 IP 限流并正确设置 Cookie 的 `Secure` |
+| `127.0.0.1,10.0.0.0/8` | 多级代理时按网段配置 |
+
+> 不要在没有受信代理的情况下指望 `X-Forwarded-For` 生效：这个头客户端可以随意伪造，
+> 采信它等于把限流交给攻击者。
+
+也支持环境变量：`BLOG_ADDR`、`BLOG_DB`、`BLOG_ABOUT`、`BLOG_ADMIN_USER`、`BLOG_CAPTCHA`、`BLOG_COMPRESS`、`BLOG_TRUSTED_PROXIES`、`BLOG_TITLE`、`BLOG_AUTHOR`、`BLOG_DESCRIPTION`、`BLOG_BIO`、`BLOG_GITHUB`、`BLOG_EMAIL`、`BLOG_ICP`。
 
 `BLOG_TITLE` 等站点信息只用于**预填初始化表单**，真正生效的是你在页面上提交的值；初始化完成后这些环境变量不再有影响，改动请到后台「站点设置」。
 
@@ -444,11 +455,21 @@ server {
 }
 ```
 
-> `X-Forwarded-Proto` 必须透传：程序靠它（或 `r.TLS`）决定会话 Cookie 是否加 `Secure` 标记。反代下漏了它，Cookie 就不会带 `Secure`。
-
-> ⚠️ **登录限流的已知限制**：限流按客户端 IP 计数，而当前实现只读取 TCP 层的 `RemoteAddr`，**不解析 `X-Forwarded-For`**。因此放在反向代理后面时，所有访客会被算作同一个来源，限流会误伤正常用户。
+> `X-Forwarded-Proto` 与 `X-Forwarded-For` 必须透传，**并且要把反向代理地址告诉程序**：
 >
-> 目前建议的应对方式：用上面的 `location /admin` 做来源 IP 白名单；或在 Nginx 层加 `limit_req` 做请求频率限制。若需要程序内按真实 IP 限流，需要加一个「信任代理」开关（默认关闭，否则伪造 `X-Forwarded-For` 就能绕过限流）。
+> ```ini
+> BLOG_TRUSTED_PROXIES=127.0.0.1
+> # 或：-trusted-proxies 127.0.0.1,10.0.0.0/8
+> ```
+>
+> 只有来自受信代理的请求才会采信这两个头。这样程序能拿到真实客户端 IP（登录/验证码限流按人计数），
+> 也能正确判断 HTTPS（会话 Cookie 的 `Secure` 标记）。**不要留空又指望 `X-Forwarded-For` 生效**：
+> 默认不信任任何代理，因为客户端可以随意伪造该头来绕过限流。
+
+> 静态资源与页面响应已带 `Content-Security-Policy`、`X-Frame-Options: DENY`、
+> `X-Content-Type-Options: nosniff`、`Referrer-Policy: same-origin`。
+> 其中 CSP 限制了 `script-src 'self'`：文章里可以写 HTML，但内联 `<script>` 与 `onclick=` 不会执行。
+> 如果你在模板里新增了内联脚本，需要改成 `static/js/` 下的独立文件，否则会被浏览器拦截。
 
 ### 备份
 
@@ -544,13 +565,19 @@ SQLite 已启用 WAL 模式、`busy_timeout` 与连接池写限制，兼顾并�
 ## 安全说明
 
 - 后台登录默认开启**滑块拼图人机校验**，校验在密码校验之前完成，失败同样计入限流
-- 密码使用 PBKDF2-HMAC-SHA256（12 万次迭代）加随机盐哈希存储，数据库中没有明文
+- 密码使用 PBKDF2-HMAC-SHA256（60 万次迭代，OWASP 建议下限）加随机盐哈希存储，数据库中没有明文；
+  迭代次数随哈希一起保存，调高不会让历史密码失效
 - 用户名与密码校验均使用恒定时间比较，避免时序侧信道
 - 所有后台写操作校验 CSRF 令牌；登录表单每次渲染都换发新令牌（写进 `HttpOnly` Cookie），滑块校验接口复用同一令牌、经 `X-CSRF-Token` 请求头传递
 - 同一来源连续 8 次登录失败会锁定 10 分钟
 - 会话 Cookie 设置 `HttpOnly` + `SameSite=Lax`，HTTPS 下自动加 `Secure`
-- 后台页面带 `X-Robots-Tag: noindex`，不会被搜索引擎收录
+- 后台页面带 `X-Robots-Tag: noindex` 与 `Cache-Control: no-store`，不会被搜索引擎收录，也不会留在共享缓存里
 - 登录后的跳转目标限制为站内路径，避免开放重定向
+- 全站响应带 `Content-Security-Policy`（`script-src 'self'`）、`X-Frame-Options: DENY`、
+  `X-Content-Type-Options: nosniff`、`Referrer-Policy: same-origin`
+- 验证码生成/校验接口按来源限流（默认 30 次/分钟），避免被刷成 CPU 放大器
+- 数据库文件权限自动收紧为 `600`；文章别名在存储层强制校验，导出文件名也做了兜底，避免路径穿越
+- `/mcp` 校验 Bearer 令牌并拒绝跨源请求（Origin 与 Host 不一致）
 
 ### 滑块拼图是怎么做的
 
@@ -592,20 +619,23 @@ SQLite 已启用 WAL 模式、`busy_timeout` 与连接池写限制，兼顾并�
 ### 部署前检查
 
 - 完成 `/init` 初始化，并设置足够长的管理员密码
-- 通过 Nginx 配置 HTTPS，并按「反向代理」一节透传请求头
+- 通过 Nginx 配置 HTTPS，按「反向代理」一节透传请求头，并设置 `BLOG_TRUSTED_PROXIES`
 - 限制 `/admin` 的访问来源 IP，减少暴露面
+- 数据库文件权限应为 `600`（程序启动时会自动收紧）、数据目录建议 `700`（新建时默认如此），systemd 单元已设 `UMask=0077`
 
 ## 已知边界
 
 - 会话保存在进程内存中，服务重启后需要重新登录；多实例部署需要换成外部存储
-- **登录限流只按 TCP 层的 `RemoteAddr` 计数，不解析 `X-Forwarded-For`**。放在反向代理后面时所有访客会被算作同一来源，需在 Nginx 层限制 `/admin` 来源 IP（详见「部署到 Linux → 反向代理」）
-- 会话 Cookie 的 `Secure` 标记依赖请求是否为 HTTPS；经反向代理时若未透传 `X-Forwarded-Proto`，程序会认为仍是 HTTP
-- Markdown 渲染开启了 `WithUnsafe()` 以支持内嵌 HTML，因此**后台账号等同于完全可信**，不要开放给他人
+- 登录限流默认按 TCP 层地址计数。放在反向代理后面时必须配置 `BLOG_TRUSTED_PROXIES`，
+  否则所有访客会被算作同一来源（详见「部署到 Linux → 反向代理」）
+- 会话 Cookie 的 `Secure` 标记依赖请求是否为 HTTPS；经反向代理时需要受信代理配置 + `X-Forwarded-Proto`
+- Markdown 渲染开启了 `WithUnsafe()` 以支持内嵌 HTML。CSP 会拦下内联脚本与事件处理器，
+  但**能写文章的人仍然可以插入任意 HTML 结构**（例如伪造的登录表单），后台账号与 MCP 令牌请等同完全可信
 - 搜索使用 `LIKE` 模糊匹配，文章量达到数万篇时建议换成 SQLite FTS5
 - 未提供图片上传，配图需要自行使用外链
 - 响应压缩是**逐次实时计算**的，没有预压缩缓存：静态资源每次请求都要重压一遍。
   流量上来后可以改为构建期生成 `.br`/`.gz` 预压缩文件（或交给 CDN）
-- MCP 服务只做令牌鉴权，不做来源 IP 限制与频率限制；修改文章 slug 后旧链接会失效（无重定向），与后台编辑行为一致
+- MCP 服务做令牌鉴权与 Origin 校验（拒绝跨源请求），但没有单独的频率限制；修改文章 slug 后旧链接会失效（无重定向），与后台编辑行为一致
 
 ## 许可证
 

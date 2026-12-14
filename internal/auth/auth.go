@@ -29,7 +29,9 @@ const (
 	// CSRFFormField 是表单携带 CSRF 令牌的字段名。
 	CSRFFormField = "_csrf"
 
-	pbkdf2Iterations = 120_000
+	// pbkdf2Iterations 取 OWASP 对 PBKDF2-HMAC-SHA256 的建议下限。
+	// 旧哈希里存的迭代次数会随哈希一起读取，因此调高不会让历史密码失效。
+	pbkdf2Iterations = 600_000
 	pbkdf2KeyLength  = 32
 	saltLength       = 16
 )
@@ -262,11 +264,50 @@ func (l *Limiter) Fail(key string) {
 	rec.count++
 }
 
+// Allow 记录一次尝试并判断是否仍在额度内，用于「按请求数」限流
+// （如验证码生成接口），而不是只统计失败的登录。
+// 与 Allowed + Fail 的组合不同，这里是单次加锁完成判断与计数，
+// 避免并发请求同时穿过检查。
+func (l *Limiter) Allow(key string) (bool, time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	now := time.Now()
+	rec, ok := l.attempts[key]
+	if !ok || now.After(rec.until) {
+		l.attempts[key] = &attemptRecord{count: 1, until: now.Add(l.window)}
+		return true, 0
+	}
+	if rec.count >= l.limit {
+		return false, time.Until(rec.until)
+	}
+	rec.count++
+	return true, 0
+}
+
 // Reset 在登录成功后清除该来源的失败记录。
 func (l *Limiter) Reset(key string) {
 	l.mu.Lock()
 	delete(l.attempts, key)
 	l.mu.Unlock()
+}
+
+// GC 清理已经过期的失败记录，返回清理数量。
+// 没有这一步时，长期运行的服务会为每个访问过的来源保留一条记录，
+// 面对大量不同 IP 的扫描会持续占用内存。
+func (l *Limiter) GC() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	now := time.Now()
+	removed := 0
+	for key, rec := range l.attempts {
+		if now.After(rec.until) {
+			delete(l.attempts, key)
+			removed++
+		}
+	}
+	return removed
 }
 
 /* ------------------------------ 工具 ------------------------------ */

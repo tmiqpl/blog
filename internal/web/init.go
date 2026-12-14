@@ -68,7 +68,7 @@ func (s *Server) handleInitSubmit(w http.ResponseWriter, r *http.Request) {
 
 	// 初始化完成后立即放行后台，并把访客从 /init 引导走
 	s.state.MarkDone()
-	clearInitCSRFCookie(w, r)
+	s.clearInitCSRFCookie(w, r)
 
 	s.logger.Info("站点初始化完成", "title", form.Title, "admin", form.Username, "seed_samples", form.SeedSamples)
 
@@ -114,7 +114,7 @@ func (s *Server) applyInit(form initForm, password string) error {
 // renderInit 渲染初始化页面。
 func (s *Server) renderInit(w http.ResponseWriter, r *http.Request, status int, errMsg string, form initForm) {
 	data := initData{
-		CSRF:       issueInitCSRF(w, r),
+		CSRF:       s.issueInitCSRF(w, r),
 		InitAction: setup.InitPath,
 		Error:      errMsg,
 		Form:       form,
@@ -202,7 +202,7 @@ func hasHTTPPrefix(u string) bool {
 /* --------------------------------- CSRF --------------------------------- */
 
 // issueInitCSRF 签发（或复用）初始化表单令牌。
-func issueInitCSRF(w http.ResponseWriter, r *http.Request) string {
+func (s *Server) issueInitCSRF(w http.ResponseWriter, r *http.Request) string {
 	if c, err := r.Cookie(initCSRFCookie); err == nil && c.Value != "" {
 		return c.Value
 	}
@@ -218,7 +218,7 @@ func issueInitCSRF(w http.ResponseWriter, r *http.Request) string {
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   isSecureRequest(r),
+		Secure:   s.isSecureRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   3600,
 	})
@@ -235,23 +235,18 @@ func checkInitCSRF(r *http.Request) bool {
 	return got != "" && subtle.ConstantTimeCompare([]byte(got), []byte(c.Value)) == 1
 }
 
-func clearInitCSRFCookie(w http.ResponseWriter, r *http.Request) {
+func (s *Server) clearInitCSRFCookie(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     initCSRFCookie,
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   isSecureRequest(r),
+		Secure:   s.isSecureRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	})
 }
 
 // isSecureRequest 判断请求是否经由 HTTPS 到达。
-// 反向代理下 TLS 在 Nginx 侧终结，因此还要看 X-Forwarded-Proto。
-func isSecureRequest(r *http.Request) bool {
-	if r.TLS != nil {
-		return true
-	}
-	return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
-}
+// 反向代理下 TLS 在 Nginx 侧终结，只有来源是受信代理时才会采信 X-Forwarded-Proto。
+func (s *Server) isSecureRequest(r *http.Request) bool { return s.proxy.IsHTTPS(r) }

@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
+	"net/mail"
 	"net/url"
 	"strconv"
 	"strings"
@@ -31,8 +31,8 @@ func (s *Server) renderLogin(w http.ResponseWriter, r *http.Request, status int,
 	data := loginData{
 		baseData: baseData{
 			Title:     "登录",
-			CSRF:      issueLoginCSRF(w, r),
-			Flash:     popFlash(w, r),
+			CSRF:      s.issueLoginCSRF(w, r),
+			Flash:     s.popFlash(w, r),
 			SiteTitle: s.siteInfo().Title,
 			Year:      time.Now().Year(),
 			Dev:       s.dev,
@@ -69,6 +69,9 @@ func (s *Server) handleCaptchaImage(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if !s.allowChallenge(w, r) {
+		return
+	}
 
 	challenge, err := s.captcha.Generate()
 	if err != nil {
@@ -77,7 +80,7 @@ func (s *Server) handleCaptchaImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	setCaptchaCookie(w, r, challenge.ID, s.captcha.TTL())
+	s.setCaptchaCookie(w, r, challenge.ID, s.captcha.TTL())
 
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
@@ -111,6 +114,9 @@ type sliderVerifyRequest struct {
 func (s *Server) handleSliderChallenge(w http.ResponseWriter, r *http.Request) {
 	if s.slider == nil {
 		http.NotFound(w, r)
+		return
+	}
+	if !s.allowChallenge(w, r) {
 		return
 	}
 
@@ -147,11 +153,15 @@ func (s *Server) handleSliderVerify(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "会话已过期，请刷新页面重试"})
 		return
 	}
+	if !s.allowChallenge(w, r) {
+		return
+	}
 
-	// 单独限流：滑块失败不计入登录失败次数，否则手滑几次就会把账号锁死
-	key := clientKey(r)
-	s.sliderLimiter.Fail(key)
-	if allowed, _ := s.sliderLimiter.Allowed(key); !allowed {
+	// 单独限流：滑块失败不计入登录失败次数，否则手滑几次就会把账号锁死。
+	// 注意必须「先判断额度、失败再计数」，否则成功校验也会消耗额度。
+	key := s.clientKey(r)
+	if allowed, wait := s.sliderLimiter.Allowed(key); !allowed {
+		writeRetryAfter(w, wait)
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{
 			"error": "操作过于频繁，请稍后再试",
 		})
@@ -169,6 +179,7 @@ func (s *Server) handleSliderVerify(w http.ResponseWriter, r *http.Request) {
 		Track:      req.Track,
 	}, key)
 	if err != nil {
+		s.sliderLimiter.Fail(key)
 		s.logger.Warn("滑块校验失败", "remote", key, "reason", err)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":    false,
@@ -178,6 +189,7 @@ func (s *Server) handleSliderVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.sliderLimiter.Reset(key)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ticket": ticket})
 }
 
@@ -196,6 +208,29 @@ func sliderErrorCode(err error) string {
 	}
 }
 
+// allowChallenge 对验证码生成/校验接口做来源限流。
+// 滑块图需要实时绘制并编码，不限流时几十个并发请求就能吃掉一个核。
+// 超出额度时直接写响应并返回 false。
+func (s *Server) allowChallenge(w http.ResponseWriter, r *http.Request) bool {
+	if allowed, wait := s.challengeLimiter.Allow(s.clientKey(r)); !allowed {
+		writeRetryAfter(w, wait)
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{
+			"error": "操作过于频繁，请稍后再试",
+		})
+		return false
+	}
+	return true
+}
+
+// writeRetryAfter 告诉客户端多久之后可以重试。
+func writeRetryAfter(w http.ResponseWriter, wait time.Duration) {
+	seconds := int(wait.Seconds()) + 1
+	if seconds < 1 {
+		seconds = 1
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(seconds))
+}
+
 // dataURL 把图片字节编码为可直接放进 <img src> 的 data URL。
 func dataURL(mime string, data []byte) string {
 	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
@@ -212,8 +247,9 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	key := clientKey(r)
+	key := s.clientKey(r)
 	if allowed, wait := s.limiter.Allowed(key); !allowed {
+		writeRetryAfter(w, wait)
 		minutes := int(wait.Minutes()) + 1
 		s.renderLogin(w, r, http.StatusTooManyRequests, BasePath,
 			fmt.Sprintf("尝试次数过多，请 %d 分钟后再试", minutes))
@@ -236,7 +272,7 @@ func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
 		id := captchaIDFromRequest(r)
 		answer := r.PostFormValue("captcha")
 
-		clearCaptchaCookie(w, r) // 无论结果如何，当前验证码都已作废
+		s.clearCaptchaCookie(w, r) // 无论结果如何，当前验证码都已作废
 
 		if !s.captcha.Verify(id, answer) {
 			s.limiter.Fail(key)
@@ -293,7 +329,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		s.auth.Destroy(sess.ID)
 	}
 	s.clearSessionCookie(w, r)
-	setFlash(w, r, "success", "已安全退出")
+	s.setFlash(w, r, "success", "已安全退出")
 	http.Redirect(w, r, BasePath+"/login", http.StatusSeeOther)
 }
 
@@ -759,8 +795,11 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request, sess
 	if info.Title == "" {
 		errs = append(errs, "站点标题不能为空")
 	}
-	if info.Email != "" && !strings.Contains(info.Email, "@") {
-		errs = append(errs, "邮箱格式不正确")
+	if info.Email != "" {
+		// 与初始化页面保持同一套校验规则
+		if _, err := mail.ParseAddress(info.Email); err != nil {
+			errs = append(errs, "邮箱格式不正确")
+		}
 	}
 	for _, link := range []struct{ name, value string }{
 		{"GitHub 地址", info.GitHub},
@@ -833,6 +872,15 @@ func (s *Server) handleAccountSave(w http.ResponseWriter, r *http.Request, sess 
 		return
 	}
 
+	// 会话里保存的是登录时的用户名，改名后旧会话会与新状态不一致，
+	// 因此把「改名」与「改密码」一样视为需要重新登录的变更。
+	storedUser, err := s.store.GetSetting(store.SettingAdminUsername)
+	if err != nil {
+		s.renderError(w, r, http.StatusInternalServerError, "保存失败", "读取账号信息失败")
+		return
+	}
+	usernameChanged := username != storedUser
+
 	values := map[string]string{store.SettingAdminUsername: username}
 
 	passwordChanged := false
@@ -859,13 +907,17 @@ func (s *Server) handleAccountSave(w http.ResponseWriter, r *http.Request, sess 
 		return
 	}
 
-	s.logger.Info("更新后台账号", "by", sess.Username, "password_changed", passwordChanged)
+	s.logger.Info("更新后台账号", "by", sess.Username, "password_changed", passwordChanged, "username_changed", usernameChanged)
 
-	if passwordChanged {
-		// 密码变更后强制所有会话重新登录
+	if passwordChanged || usernameChanged {
+		// 凭证变更后强制所有会话重新登录
 		s.auth.DestroyAll()
 		s.clearSessionCookie(w, r)
-		setFlash(w, r, "success", "密码已更新，请使用新密码重新登录")
+		msg := "密码已更新，请使用新密码重新登录"
+		if !passwordChanged {
+			msg = "用户名已更新，请重新登录"
+		}
+		s.setFlash(w, r, "success", msg)
 		http.Redirect(w, r, BasePath+"/login", http.StatusSeeOther)
 		return
 	}
@@ -935,10 +987,6 @@ func atoiDefault(raw string, fallback int) int {
 	return n
 }
 
-func clientKey(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
-}
+// clientKey 返回用于限流的来源标识。
+// 配置了受信代理时会解析 X-Forwarded-For，否则只认 TCP 层地址。
+func (s *Server) clientKey(r *http.Request) string { return s.proxy.ClientIP(r) }

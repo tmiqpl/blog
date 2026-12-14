@@ -31,6 +31,7 @@ import (
 	"github.com/tmiqpl/blog/internal/compress"
 	"github.com/tmiqpl/blog/internal/content"
 	"github.com/tmiqpl/blog/internal/mcp"
+	"github.com/tmiqpl/blog/internal/proxy"
 	"github.com/tmiqpl/blog/internal/setup"
 	"github.com/tmiqpl/blog/internal/store"
 	"github.com/tmiqpl/blog/internal/web"
@@ -97,7 +98,8 @@ func usage() {
 
 用法:
   blog serve  [-addr :18080] [-db data/blog.db] [-about content/about.md]
-              [-admin-user admin] [-captcha slider|image|off] [-compress 5KB|off] [-dev]
+              [-admin-user admin] [-captcha slider|image|off] [-compress 5KB|off]
+              [-trusted-proxies 127.0.0.1] [-dev]
   blog import [-db data/blog.db] [-draft] [目录]
   blog export [-db data/blog.db] [目录]
   blog version
@@ -125,6 +127,10 @@ MCP 接入:
     on                  开启压缩并使用默认阈值
   阈值越大压得越少，压得太小的响应反而更大、更费 CPU。
 
+  -trusted-proxies 指定受信反向代理的地址（如 127.0.0.1 或 10.0.0.0/8）。
+  只有来自这些地址的请求才会采信 X-Forwarded-For / X-Forwarded-Proto，
+  用于还原真实客户端 IP（登录限流）与 HTTPS 标记（Cookie Secure）。
+
 首次启动:
   数据库为空时站点处于「未初始化」状态，访问任何页面都会引导到 /init。
   在那里填好站点信息与管理员账号后即完成初始化，/init 随即对外关闭。
@@ -132,7 +138,7 @@ MCP 接入:
 
 环境变量:
   BLOG_ADDR / BLOG_DB / BLOG_ABOUT
-  BLOG_ADMIN_USER / BLOG_CAPTCHA / BLOG_COMPRESS
+  BLOG_ADMIN_USER / BLOG_CAPTCHA / BLOG_COMPRESS / BLOG_TRUSTED_PROXIES
   BLOG_TITLE / BLOG_AUTHOR / BLOG_DESCRIPTION / BLOG_BIO
   BLOG_GITHUB / BLOG_EMAIL / BLOG_ICP
 `)
@@ -153,6 +159,8 @@ func cmdServe(args []string) error {
 		"后台登录人机校验方式：slider（滑块拼图）| image（字符验证码）| off（关闭）")
 	compressArg := flags.String("compress", env("BLOG_COMPRESS", "5KB"),
 		"响应压缩：阈值（5KB / 10240 / 1MB）或 off（关闭）")
+	trustedProxies := flags.String("trusted-proxies", env("BLOG_TRUSTED_PROXIES", ""),
+		"受信反向代理的 IP / CIDR 列表（逗号分隔）；为空表示不信任任何代理")
 	dev := flags.Bool("dev", false, "开发模式：禁用静态资源缓存")
 	_ = flags.Parse(args)
 
@@ -162,6 +170,11 @@ func cmdServe(args []string) error {
 	compressSpec, err := compress.ParseSpec(*compressArg)
 	if err != nil {
 		return fmt.Errorf("解析 -compress 参数失败: %w", err)
+	}
+
+	proxyCfg, err := proxy.New(*trustedProxies)
+	if err != nil {
+		return fmt.Errorf("解析 -trusted-proxies 参数失败: %w", err)
 	}
 
 	db, err := store.Open(*dbPath)
@@ -197,6 +210,7 @@ func cmdServe(args []string) error {
 		SiteDefaults:     siteInfo(),
 		State:            state,
 		DefaultAdminUser: *adminUser,
+		Proxy:            proxyCfg,
 	})
 	if err != nil {
 		return err
@@ -229,6 +243,7 @@ func cmdServe(args []string) error {
 		State:        state,
 		Logger:       logger,
 		Dev:          *dev,
+		Proxy:        proxyCfg,
 	})
 	if err != nil {
 		return err
@@ -245,7 +260,9 @@ func cmdServe(args []string) error {
 	root := http.NewServeMux()
 	root.Handle("/admin", adminSrv.Handler())
 	root.Handle("/admin/", adminSrv.Handler())
-	root.Handle("/mcp", mcpSrv.Handler())
+	// MCP 的 Streamable HTTP 会建立长连接的 SSE 流，
+	// 不能被服务器的全局 WriteTimeout（30s）提前掐断。
+	root.Handle("/mcp", allowStreamingWrites(mcpSrv.Handler()))
 	root.Handle("/", siteSrv.Handler())
 
 	// 压缩放在日志内层：日志里的 bytes 就是实际发出的字节数，
@@ -254,11 +271,12 @@ func cmdServe(args []string) error {
 
 	httpServer := &http.Server{
 		Addr:              *addr,
-		Handler:           logRequests(logger, compressed),
+		Handler:           securityHeaders(logRequests(logger, compressed)),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       90 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -359,6 +377,9 @@ func cmdImport(args []string) error {
 			title = fallbackTitle(body, path)
 		}
 		slug := fm.Slug
+		if slug != "" && !store.ValidSlug(slug) {
+			return fmt.Errorf("解析 %s 失败: slug %q 不合法，只能包含中文、字母、数字、连字符和下划线", path, slug)
+		}
 
 		paths = append(paths, path)
 		inputs = append(inputs, store.PostInput{
@@ -594,8 +615,51 @@ func (r *statusRecorder) Flush() {
 	}
 }
 
+// Unwrap 让 http.ResponseController 能穿过这层包装，
+// 从而使用 SetWriteDeadline 等底层能力（MCP 的 SSE 流需要）。
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
 // 文件名仅依赖数据库 ID，不受别名大小写、长度及文件系统限制影响。
 func exportFileName(id int64) string { return fmt.Sprintf("post-%d.md", id) }
+
+// securityHeaders 统一添加安全响应头。
+//
+// CSP 是这里最关键的一条：文章正文允许内嵌原始 HTML（goldmark 的 WithUnsafe），
+// 没有 CSP 时一段 <script> 就是持久化 XSS；限制 script-src 为 'self' 后，
+// 内联脚本与内联事件处理器都会被浏览器拦下，只允许加载本站的 JS 文件。
+// 样式仍允许内联（模板与 Markdown 里都有 style 属性）。
+const contentSecurityPolicy = "default-src 'self'; " +
+	"base-uri 'none'; " +
+	"object-src 'none'; " +
+	"frame-ancestors 'none'; " +
+	"form-action 'self'; " +
+	"script-src 'self'; " +
+	"style-src 'self' 'unsafe-inline'; " +
+	"img-src 'self' data: https:; " +
+	"font-src 'self' data:; " +
+	"connect-src 'self'; " +
+	"media-src 'self' https:"
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", contentSecurityPolicy)
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "same-origin")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// allowStreamingWrites 清除写超时，供 SSE 这类长连接使用。
+// 全局 WriteTimeout 对普通请求是必要的保护，但会掐断 MCP 的流式响应。
+func allowStreamingWrites(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 失败也不阻断请求：某些包装类型不支持设置超时，此时退回全局设置。
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+		next.ServeHTTP(w, r)
+	})
+}
 
 func env(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {

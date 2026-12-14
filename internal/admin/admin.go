@@ -11,11 +11,13 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/tmiqpl/blog/internal/auth"
 	"github.com/tmiqpl/blog/internal/captcha"
+	"github.com/tmiqpl/blog/internal/proxy"
 	"github.com/tmiqpl/blog/internal/setup"
 	"github.com/tmiqpl/blog/internal/site"
 	"github.com/tmiqpl/blog/internal/store"
@@ -38,20 +40,22 @@ const (
 
 // Server 是管理后台的 HTTP 服务。
 type Server struct {
-	store         *store.Store
-	auth          *auth.Manager
-	limiter       *auth.Limiter
-	sliderLimiter *auth.Limiter // 滑块校验的独立限流，避免与登录失败次数互相影响
-	captchaMode   string
-	captcha       *captcha.Manager       // image 模式
-	slider        *captcha.SliderManager // slider 模式
-	templates     map[string]*template.Template
-	static        http.Handler
-	siteDefaults  site.Info
-	state         *setup.State
-	logger        *slog.Logger
-	dev           bool
-	mux           *http.ServeMux
+	store            *store.Store
+	auth             *auth.Manager
+	limiter          *auth.Limiter
+	sliderLimiter    *auth.Limiter // 滑块校验的独立限流，避免与登录失败次数互相影响
+	challengeLimiter *auth.Limiter // 验证码生成接口的限流，防止被刷成 CPU 放大器
+	proxy            *proxy.Config // 受信反向代理，用于解析真实来源与协议
+	captchaMode      string
+	captcha          *captcha.Manager       // image 模式
+	slider           *captcha.SliderManager // slider 模式
+	templates        map[string]*template.Template
+	static           http.Handler
+	siteDefaults     site.Info
+	state            *setup.State
+	logger           *slog.Logger
+	dev              bool
+	mux              *http.ServeMux
 }
 
 // Options 是构造后台服务所需的依赖。
@@ -68,6 +72,8 @@ type Options struct {
 	State  *setup.State
 	Logger *slog.Logger
 	Dev    bool
+	// Proxy 描述受信反向代理；为 nil 时不信任任何代理。
+	Proxy *proxy.Config
 }
 
 // New 构造管理后台服务。
@@ -100,20 +106,27 @@ func New(opts Options) (*Server, error) {
 		mode = CaptchaModeImage
 	}
 
+	proxyCfg := opts.Proxy
+	if proxyCfg == nil {
+		proxyCfg, _ = proxy.New("")
+	}
+
 	s := &Server{
-		store:         opts.Store,
-		auth:          authMgr,
-		limiter:       auth.NewLimiter(8, 10*time.Minute),
-		sliderLimiter: auth.NewLimiter(40, 10*time.Minute),
-		captchaMode:   mode,
-		captcha:       opts.Captcha,
-		slider:        opts.Slider,
-		templates:     tpls,
-		static:        http.FileServer(http.FS(staticSub)),
-		siteDefaults:  opts.SiteDefaults,
-		state:         opts.State,
-		logger:        logger,
-		dev:           opts.Dev,
+		store:            opts.Store,
+		proxy:            proxyCfg,
+		auth:             authMgr,
+		limiter:          auth.NewLimiter(8, 10*time.Minute),
+		sliderLimiter:    auth.NewLimiter(40, 10*time.Minute),
+		challengeLimiter: auth.NewLimiter(30, time.Minute),
+		captchaMode:      mode,
+		captcha:          opts.Captcha,
+		slider:           opts.Slider,
+		templates:        tpls,
+		static:           http.FileServer(http.FS(staticSub)),
+		siteDefaults:     opts.SiteDefaults,
+		state:            opts.State,
+		logger:           logger,
+		dev:              opts.Dev,
 	}
 	s.routes()
 	return s, nil
@@ -140,7 +153,7 @@ func (s *Server) gate(next http.Handler) http.Handler {
 	})
 }
 
-// GC 清理过期会话、验证码与滑块票据，供后台定时任务调用。
+// GC 清理过期会话、验证码、滑块票据与限流记录，供后台定时任务调用。
 func (s *Server) GC() {
 	s.auth.GC()
 	if s.captcha != nil {
@@ -149,13 +162,16 @@ func (s *Server) GC() {
 	if s.slider != nil {
 		s.slider.GC()
 	}
+	s.limiter.GC()
+	s.sliderLimiter.GC()
+	s.challengeLimiter.GC()
 }
 
 func (s *Server) routes() {
 	mux := http.NewServeMux()
 
 	// 静态资源（后台样式与脚本）
-	mux.Handle("GET /admin/static/", http.StripPrefix("/admin/static/", s.static))
+	mux.Handle("GET /admin/static/", http.StripPrefix("/admin/static/", noDirectoryListing(s.static)))
 
 	// 登录 / 登出
 	mux.HandleFunc("GET /admin/login", s.redirectIfAuthed(s.handleLoginPage))
@@ -217,7 +233,7 @@ func (s *Server) baseAuthed(w http.ResponseWriter, r *http.Request, sess *auth.S
 		Nav:       nav,
 		Username:  sess.Username,
 		CSRF:      sess.CSRF,
-		Flash:     popFlash(w, r),
+		Flash:     s.popFlash(w, r),
 		SiteTitle: s.siteInfo().Title,
 		Year:      time.Now().Year(),
 		Dev:       s.dev,
@@ -247,6 +263,8 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, status int, page
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+	// 后台页面含 CSRF 令牌与文章草稿，不应进入浏览器/代理缓存。
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
 	w.WriteHeader(status)
 	_, _ = buf.WriteTo(w)
 }
@@ -274,7 +292,7 @@ func (s *Server) renderError(w http.ResponseWriter, r *http.Request, status int,
 /* ---------------------------- 登录 CSRF ---------------------------- */
 
 // issueLoginCSRF 为登录表单签发一次性令牌。
-func issueLoginCSRF(w http.ResponseWriter, r *http.Request) string {
+func (s *Server) issueLoginCSRF(w http.ResponseWriter, r *http.Request) string {
 	token, err := auth.RandomToken(24)
 	if err != nil {
 		return ""
@@ -284,7 +302,7 @@ func issueLoginCSRF(w http.ResponseWriter, r *http.Request) string {
 		Value:    token,
 		Path:     BasePath,
 		HttpOnly: true,
-		Secure:   isSecureRequest(r),
+		Secure:   s.isSecureRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   900,
 	})
@@ -321,9 +339,8 @@ func safeNext(raw string) string {
 
 // pathID 解析路径中的数字 ID。
 func pathID(r *http.Request, name string) (int64, error) {
-	raw := r.PathValue(name)
-	var id int64
-	if _, err := fmt.Sscanf(raw, "%d", &id); err != nil || id <= 0 {
+	id, err := strconv.ParseInt(r.PathValue(name), 10, 64)
+	if err != nil || id <= 0 {
 		return 0, errors.New("无效的 ID")
 	}
 	return id, nil
@@ -380,4 +397,15 @@ func EnsureAdmin(st *store.Store, username, password string) (AdminBootstrap, er
 	out.Username = username
 	out.Password = password
 	return out, nil
+}
+
+// noDirectoryListing 关闭后台静态目录的自动索引。
+func noDirectoryListing(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/") {
+			http.NotFound(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }

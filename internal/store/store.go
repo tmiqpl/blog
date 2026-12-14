@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite" // 纯 Go 实现的 SQLite 驱动，注册名为 "sqlite"
@@ -25,8 +26,18 @@ type Store struct {
 // 这里不会写入任何示例数据：站点首次启动时处于「未初始化」状态，由 /init 页面
 // 引导站主完成设置；示例文章则由初始化页面按站主的选择调用 SeedSamplePosts 写入。
 func Open(path string) (*Store, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("数据库路径不能为空")
+	}
+	// DSN 由「路径 + ?参数」拼接而成，路径里再出现 ? 或 # 会被当成参数分隔符，
+	// 导致实际打开的文件与预期不同，因此直接拒绝。
+	if strings.ContainsAny(path, "?#") {
+		return nil, fmt.Errorf("数据库路径不能包含 ? 或 #: %q", path)
+	}
+
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		// 目录与数据库文件都只允许属主访问：里面有密码哈希与 MCP 令牌。
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, fmt.Errorf("创建数据目录失败: %w", err)
 		}
 	}
@@ -41,11 +52,23 @@ func Open(path string) (*Store, error) {
 	db.SetConnMaxLifetime(0)
 
 	if err := db.Ping(); err != nil {
+		_ = db.Close()
 		return nil, fmt.Errorf("连接数据库失败: %w", err)
+	}
+
+	// 收紧数据库文件权限。SQLite 的 -wal / -shm 会沿用主库文件的模式，
+	// 因此必须在建表（首次写 WAL）之前完成这一步。
+	// 内存库没有对应文件，跳过。
+	if path != ":memory:" {
+		if err := os.Chmod(path, 0o600); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("收紧数据库权限失败: %w", err)
+		}
 	}
 
 	s := &Store{db: db}
 	if err := s.migrate(); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
 	return s, nil

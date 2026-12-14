@@ -9,6 +9,7 @@ import (
 	"crypto/subtle"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -66,7 +67,30 @@ func (s *Server) MCP() *sdk.Server { return s.server }
 func (s *Server) Handler() http.Handler {
 	inner := sdk.NewStreamableHTTPHandler(
 		func(*http.Request) *sdk.Server { return s.server }, nil)
-	return s.requireToken(inner)
+	return s.checkOrigin(s.requireToken(inner))
+}
+
+// checkOrigin 拒绝跨源请求，防止浏览器页面借用户的本地访问能力
+// 发起 DNS rebinding 攻击。非浏览器客户端（无 Origin 头）不受影响。
+func (s *Server) checkOrigin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" && !sameOrigin(origin, r.Host) {
+			http.Error(w, "跨源请求被拒绝", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// sameOrigin 判断 Origin 是否与当前 Host 一致。
+// "null" 与无法解析的值一律视为跨源。
+func sameOrigin(origin, host string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, host)
 }
 
 // registerTools 注册全部 MCP 工具。

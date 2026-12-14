@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tmiqpl/blog/internal/proxy"
 	"github.com/tmiqpl/blog/internal/setup"
 	"github.com/tmiqpl/blog/internal/site"
 	"github.com/tmiqpl/blog/internal/store"
@@ -30,6 +31,7 @@ type Server struct {
 	state            *setup.State
 	logger           *slog.Logger
 	dev              bool
+	proxy            *proxy.Config
 	mux              *http.ServeMux
 }
 
@@ -46,6 +48,8 @@ type Options struct {
 	// State 是站点初始化状态；为 nil 时视为已初始化（不启用引导）。
 	State  *setup.State
 	Logger *slog.Logger
+	// Proxy 描述受信反向代理；为 nil 时不信任任何代理。
+	Proxy *proxy.Config
 }
 
 // New 构造一个可用的 Server。
@@ -65,8 +69,14 @@ func New(opts Options) (*Server, error) {
 		logger = slog.Default()
 	}
 
+	proxyCfg := opts.Proxy
+	if proxyCfg == nil {
+		proxyCfg, _ = proxy.New("")
+	}
+
 	s := &Server{
 		store:            opts.Store,
+		proxy:            proxyCfg,
 		templates:        tpls,
 		static:           http.FileServer(http.FS(staticSub)),
 		siteDefaults:     opts.SiteDefaults,
@@ -124,7 +134,7 @@ func (s *Server) routes() {
 	mux := http.NewServeMux()
 
 	// 静态资源
-	mux.Handle("GET /static/", http.StripPrefix("/static/", s.cacheControl(s.static)))
+	mux.Handle("GET /static/", http.StripPrefix("/static/", s.cacheControl(noDirectoryListing(s.static))))
 
 	// 浏览器默认会请求 /favicon.ico，统一指向 SVG 图标
 	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
@@ -247,6 +257,18 @@ func pageParam(r *http.Request) int {
 		return 10000
 	}
 	return n
+}
+
+// noDirectoryListing 关闭静态目录的自动索引，避免暴露目录结构。
+// 具体文件仍然正常返回。
+func noDirectoryListing(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/") {
+			http.NotFound(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // cacheControl 为静态资源加上基础缓存头；开发模式下禁用缓存，便于实时预览改动。

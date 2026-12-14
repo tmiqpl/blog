@@ -30,8 +30,8 @@ func (f PostFilter) where() (string, []any) {
 	}
 
 	if kw := strings.TrimSpace(f.Keyword); kw != "" {
-		like := "%" + kw + "%"
-		conds = append(conds, "(p.title LIKE ? OR p.slug LIKE ? OR p.content LIKE ?)")
+		like := likePattern(kw)
+		conds = append(conds, "(p.title LIKE ? ESCAPE '\\' OR p.slug LIKE ? ESCAPE '\\' OR p.content LIKE ? ESCAPE '\\')")
 		args = append(args, like, like, like)
 	}
 
@@ -200,10 +200,14 @@ func (s *Store) ListTagsAdmin() ([]TagUsage, error) {
 	return out, rows.Err()
 }
 
-// RenameTag 修改标签名称与 slug，名称重复时返回错误。
+// RenameTag 修改标签名称与 slug，名称或 slug 非法、重复时返回错误。
 func (s *Store) RenameTag(id int64, name, slug string) error {
-	if strings.TrimSpace(name) == "" {
+	name = strings.TrimSpace(name)
+	if name == "" {
 		return errors.New("标签名不能为空")
+	}
+	if !ValidSlug(slug) {
+		return fmt.Errorf("标签别名 %q 不合法：只能包含中文、字母、数字、连字符和下划线", slug)
 	}
 	_, err := s.db.Exec(`UPDATE tags SET name = ?, slug = ? WHERE id = ?`, name, slug, id)
 	if err != nil {

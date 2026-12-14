@@ -235,3 +235,48 @@ func TestRandomTokenUniqueness(t *testing.T) {
 		seen[token] = true
 	}
 }
+
+func TestHashPasswordUsesCurrentIterations(t *testing.T) {
+	encoded, err := HashPassword("password")
+	if err != nil {
+		t.Fatalf("生成哈希失败: %v", err)
+	}
+
+	parts := strings.Split(encoded, "$")
+	if len(parts) != 4 {
+		t.Fatalf("哈希格式异常: %q", encoded)
+	}
+	if parts[1] != "600000" {
+		t.Errorf("迭代次数 = %s，期望 600000（OWASP 对 PBKDF2-SHA256 的建议下限）", parts[1])
+	}
+}
+
+func TestLimiterGarbageCollection(t *testing.T) {
+	l := NewLimiter(1, 20*time.Millisecond)
+
+	l.Fail("192.0.2.1")
+	l.Fail("192.0.2.2")
+	time.Sleep(30 * time.Millisecond)
+
+	if n := l.GC(); n != 2 {
+		t.Errorf("GC 清理数量 = %d，期望 2", n)
+	}
+	if n := l.GC(); n != 0 {
+		t.Errorf("重复 GC 应清理 0 条，实际 %d", n)
+	}
+}
+
+func TestLimiterAllowCountsEveryCall(t *testing.T) {
+	l := NewLimiter(2, time.Minute)
+	const key = "192.0.2.1"
+
+	if allowed, _ := l.Allow(key); !allowed {
+		t.Fatal("第 1 次调用应在额度内")
+	}
+	if allowed, _ := l.Allow(key); !allowed {
+		t.Fatal("第 2 次调用应在额度内")
+	}
+	if allowed, _ := l.Allow(key); allowed {
+		t.Error("第 3 次调用应超出额度")
+	}
+}

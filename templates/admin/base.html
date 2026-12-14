@@ -10,20 +10,7 @@
   <link rel="stylesheet" href="/static/css/tokens.css">
   <link rel="stylesheet" href="/static/css/prose.css">
   <link rel="stylesheet" href="/static/css/admin.css">
-  <script>
-    (function () {
-      try {
-        var saved = localStorage.getItem("blog-theme");
-        if (saved !== "light" && saved !== "dark") {
-          saved = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches
-            ? "light" : "dark";
-        }
-        document.documentElement.setAttribute("data-theme", saved);
-      } catch (e) {
-        document.documentElement.setAttribute("data-theme", "dark");
-      }
-    })();
-  </script>
+  <script src="/static/js/theme.js"></script>
 </head>
 <body class="admin-shell{{if not .Nav}} is-bare{{end}}">
 {{if .Nav}}

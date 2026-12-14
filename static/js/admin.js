@@ -611,6 +611,10 @@
 
     var copyToken = document.getElementById("mcp-copy");
     var token = document.getElementById("mcp-token");
+    if (token) {
+      // 原来是内联 onclick="this.select()"，内联处理器会被 CSP 拦掉
+      token.addEventListener("click", function () { token.select(); });
+    }
     if (copyToken && token) {
       copyToken.addEventListener("click", function () { copyFrom(token, copyToken); });
     }

@@ -22,13 +22,9 @@ type authedHandler func(w http.ResponseWriter, r *http.Request, sess *auth.Sessi
 
 /* --------------------------- 会话 Cookie --------------------------- */
 
-// isSecureRequest 判断当前请求是否走 HTTPS（兼容反向代理）。
-func isSecureRequest(r *http.Request) bool {
-	if r.TLS != nil {
-		return true
-	}
-	return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
-}
+// isSecureRequest 判断当前请求是否走 HTTPS。
+// 反向代理下只有来源是受信代理时才会采信 X-Forwarded-Proto。
+func (s *Server) isSecureRequest(r *http.Request) bool { return s.proxy.IsHTTPS(r) }
 
 func (s *Server) sessionFrom(r *http.Request) (*auth.Session, bool) {
 	c, err := r.Cookie(auth.SessionCookieName)
@@ -48,7 +44,7 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, sess *
 		Value:    sess.ID,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   isSecureRequest(r),
+		Secure:   s.isSecureRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		Expires:  sess.ExpiresAt,
 		MaxAge:   maxAge,
@@ -61,7 +57,7 @@ func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   isSecureRequest(r),
+		Secure:   s.isSecureRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	})
@@ -70,21 +66,21 @@ func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 /* ----------------------------- 提示消息 ----------------------------- */
 
 // setFlash 通过 Cookie 传递一次性提示消息。
-func setFlash(w http.ResponseWriter, r *http.Request, kind, message string) {
+func (s *Server) setFlash(w http.ResponseWriter, r *http.Request, kind, message string) {
 	value := base64.RawURLEncoding.EncodeToString([]byte(kind + "|" + message))
 	http.SetCookie(w, &http.Cookie{
 		Name:     flashCookieName,
 		Value:    value,
 		Path:     "/admin",
 		HttpOnly: true,
-		Secure:   isSecureRequest(r),
+		Secure:   s.isSecureRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   30,
 	})
 }
 
 // popFlash 读取并立即清除提示消息。
-func popFlash(w http.ResponseWriter, r *http.Request) *flashMessage {
+func (s *Server) popFlash(w http.ResponseWriter, r *http.Request) *flashMessage {
 	c, err := r.Cookie(flashCookieName)
 	if err != nil || c.Value == "" {
 		return nil
@@ -95,7 +91,7 @@ func popFlash(w http.ResponseWriter, r *http.Request) *flashMessage {
 		Value:    "",
 		Path:     "/admin",
 		HttpOnly: true,
-		Secure:   isSecureRequest(r),
+		Secure:   s.isSecureRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	})
@@ -108,18 +104,29 @@ func popFlash(w http.ResponseWriter, r *http.Request) *flashMessage {
 	if !ok || message == "" {
 		return nil
 	}
-	return &flashMessage{Kind: kind, Message: message}
+	return &flashMessage{Kind: normalizeFlashKind(kind), Message: message}
+}
+
+// normalizeFlashKind 只允许三种已知类型。
+// Kind 会被拼进 CSS 类名，而 Cookie 可由客户端伪造，因此不能直接相信。
+func normalizeFlashKind(kind string) string {
+	switch kind {
+	case "success", "error", "info":
+		return kind
+	default:
+		return "info"
+	}
 }
 
 // redirectWithFlash 设置提示并跳转。
 func (s *Server) redirectWithFlash(w http.ResponseWriter, r *http.Request, to, kind, message string) {
-	setFlash(w, r, kind, message)
+	s.setFlash(w, r, kind, message)
 	http.Redirect(w, r, to, http.StatusSeeOther)
 }
 
 /* ---------------------------- 验证码 Cookie ---------------------------- */
 
-func setCaptchaCookie(w http.ResponseWriter, r *http.Request, id string, ttl time.Duration) {
+func (s *Server) setCaptchaCookie(w http.ResponseWriter, r *http.Request, id string, ttl time.Duration) {
 	maxAge := int(ttl.Seconds())
 	if maxAge < 1 {
 		maxAge = 1
@@ -129,19 +136,19 @@ func setCaptchaCookie(w http.ResponseWriter, r *http.Request, id string, ttl tim
 		Value:    id,
 		Path:     BasePath,
 		HttpOnly: true,
-		Secure:   isSecureRequest(r),
+		Secure:   s.isSecureRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   maxAge,
 	})
 }
 
-func clearCaptchaCookie(w http.ResponseWriter, r *http.Request) {
+func (s *Server) clearCaptchaCookie(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     captchaCookieName,
 		Value:    "",
 		Path:     BasePath,
 		HttpOnly: true,
-		Secure:   isSecureRequest(r),
+		Secure:   s.isSecureRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	})

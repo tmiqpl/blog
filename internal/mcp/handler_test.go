@@ -79,3 +79,45 @@ func TestHandlerAcceptsValidToken(t *testing.T) {
 		t.Errorf("正确 Token 不应被认证层拦截，实际 %d", rec.Code)
 	}
 }
+
+func TestHandlerRejectsCrossOriginRequests(t *testing.T) {
+	st := newTestStore(t)
+	if err := st.SetSetting(store.SettingMCPToken, "secret-token"); err != nil {
+		t.Fatal(err)
+	}
+	h := newHandler(t, st)
+
+	for name, origin := range map[string]string{
+		"外部站点": "https://evil.example",
+		"null": "null",
+		"畸形地址": "://bad",
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+		req.Header.Set("Authorization", "Bearer secret-token")
+		req.Header.Set("Origin", origin)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("%s：跨源请求应返回 403，实际 %d", name, rec.Code)
+		}
+	}
+}
+
+func TestHandlerAcceptsSameOriginRequest(t *testing.T) {
+	st := newTestStore(t)
+	if err := st.SetSetting(store.SettingMCPToken, "secret-token"); err != nil {
+		t.Fatal(err)
+	}
+	h := newHandler(t, st)
+
+	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	req.Header.Set("Origin", "http://"+req.Host)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code == http.StatusForbidden || rec.Code == http.StatusUnauthorized {
+		t.Errorf("同源请求不应被拒绝，实际 %d", rec.Code)
+	}
+}

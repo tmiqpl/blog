@@ -33,7 +33,7 @@ func (in *PostInput) prepare() error {
 			return errors.New("无法从标题生成合法别名，请手动填写")
 		}
 	} else if !ValidSlug(in.Slug) {
-		return fmt.Errorf("slug %q 不合法：只能包含中文、字母、数字、连字符和下划线", in.Slug)
+		return fmt.Errorf("别名 %q 不合法：只能包含中文、字母、数字、连字符和下划线", in.Slug)
 	}
 	if in.Summary == "" {
 		in.Summary = markdown.Excerpt(in.Content, 120)
